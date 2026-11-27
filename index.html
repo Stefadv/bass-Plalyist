@@ -61,9 +61,11 @@ header {
 .tuner-scale { position: absolute; left: 0; right: 0; top: 22px; height: 6px; border-radius: 3px;
   background: linear-gradient(90deg, #cc0000 0%, #cc0000 20%, #666 40%, #1db954 47%,
   #1db954 53%, #666 60%, #cc0000 80%, #cc0000 100%); }
-.tuner-needle { position: absolute; left: 50%; top: 0; width: 4px; height: 30px;
-  background: #fff; border-radius: 2px; transform: translateX(-50%) rotate(0deg);
-  transform-origin: 50% 34px; transition: transform .12s; box-shadow: 0 0 8px rgba(255,255,255,0.5); }
+.tuner-cursor { position: absolute; top: -4px; width: 10px; height: 34px;
+  background: var(--gold); border: 2px solid #fff; border-radius: 5px;
+  left: 50%; transform: translateX(-50%); transition: left .15s ease, background .15s;
+  box-shadow: 0 0 10px rgba(245,197,24,0.7); }
+.tuner-cursor.ok { background: #1db954; box-shadow: 0 0 10px rgba(29,185,84,0.8); }
 .tuner-cents { font-size: 0.85rem; color: var(--text2); min-height: 1.2em; margin-bottom: 14px; }
 .tuner-strings { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
 .tuner-str { background: var(--bg3); border: 1px solid var(--border); border-radius: 8px;
@@ -637,7 +639,7 @@ header {
     <div class="tuner-freq" id="tunerFreq">Joue une corde…</div>
     <div class="tuner-gauge">
       <div class="tuner-scale"></div>
-      <div class="tuner-needle" id="tunerNeedle"></div>
+      <div class="tuner-cursor" id="tunerNeedle"></div>
     </div>
     <div class="tuner-cents" id="tunerCents"></div>
     <div class="tuner-strings" id="tunerStrings"></div>
@@ -703,60 +705,105 @@ function buildTunerStrings() {
 function refreshTunerHighlight(nearNote) {
   tunerStrWrap.querySelectorAll('.tuner-str').forEach(el => {
     el.classList.toggle('active', el.dataset.note === tunerTarget);
-    el.classList.toggle('near', el.dataset.note === nearNote && nearNote !== null);
+    el.classList.remove('near');
   });
 }
 
-// Détection de hauteur par autocorrélation (AMDF simplifiée)
-function autoCorrelate(buf, sampleRate) {
-  const SIZE = buf.length;
+// Détection de hauteur par autocorrélation (algorithme ACF2+ éprouvé, style accordeur web)
+function autoCorrelate(bufIn, sampleRate) {
+  const SIZE = bufIn.length;
   let rms = 0;
-  for (let i = 0; i < SIZE; i++) rms += buf[i] * buf[i];
+  for (let i = 0; i < SIZE; i++) rms += bufIn[i] * bufIn[i];
   rms = Math.sqrt(rms / SIZE);
-  if (rms < 0.008) return { freq: -1, rms };
-  const c = new Array(SIZE).fill(0);
-  for (let lag = 0; lag < SIZE; lag++)
-    for (let i = 0; i < SIZE - lag; i++) c[lag] += buf[i] * buf[i + lag];
-  let d = 1;
-  while (d < SIZE - 1 && c[d] > c[d - 1]) d++;
-  let maxval = 0, pos = -1;
-  for (let i = d; i < SIZE; i++) { if (c[i] > maxval) { maxval = c[i]; pos = i; } }
-  if (pos <= 0) return { freq: -1, rms };
-  let T0 = pos;
-  const x1 = c[T0 - 1], x2 = c[T0], x3 = c[T0 + 1] || 0;
+  if (rms < 0.01) return -1; // signal trop faible
+
+  // 1) Rogner les bords de faible amplitude (réduit les erreurs d'octave)
+  let r1 = 0, r2 = SIZE - 1;
+  const thres = 0.2;
+  for (let i = 0; i < SIZE / 2; i++) if (Math.abs(bufIn[i]) < thres) { r1 = i; break; }
+  for (let i = 1; i < SIZE / 2; i++) if (Math.abs(bufIn[SIZE - i]) < thres) { r2 = SIZE - i; break; }
+  const buf = bufIn.slice(r1, r2);
+  const newSize = buf.length;
+  if (newSize < 256) return -1; // pas assez de signal utile
+
+  // 2) Autocorrélation : on ne calcule que les lags utiles pour une basse
+  const minLag = Math.max(2, Math.floor(sampleRate / 500));  // au-dessus de 500 Hz
+  const maxLag = Math.min(newSize - 1, Math.ceil(sampleRate / 25)); // en dessous de 25 Hz
+  if (maxLag <= minLag) return -1;
+
+  const c = new Array(maxLag + 1).fill(0);
+  for (let lag = 0; lag <= maxLag; lag++)
+    for (let j = 0; j < newSize - lag; j++) c[lag] += buf[j] * buf[j + lag];
+
+  // 3) Sauter la descente initiale puis chercher le premier vrai pic
+  let d = minLag;
+  while (d < maxLag && c[d] > c[d + 1]) d++;
+  let maxval = -1, T0 = -1;
+  for (let i = d; i <= maxLag; i++) {
+    if (c[i] > maxval) { maxval = c[i]; T0 = i; }
+  }
+  if (T0 <= 0) return -1;
+
+  // 4) Interpolation parabolique pour sous-échantillonner le pic
+  const x1 = c[T0 - 1], x2 = c[T0], x3 = c[T0 + 1] !== undefined ? c[T0 + 1] : 0;
   const a = (x1 + x3 - 2 * x2) / 2, b = (x3 - x1) / 2;
   if (a) T0 = T0 - b / (2 * a);
-  return { freq: sampleRate / T0, rms };
+
+  const freq = sampleRate / T0;
+  if (freq < 25 || freq > 500) return -1;
+  return freq;
 }
 
 function tunerLoop(analyser, buf) {
   const sampleRate = tunerCtx.sampleRate;
-  let last = '';
+  let lastRun = 0, lastSound = 0;
   const loop = () => {
     tunerRaf = requestAnimationFrame(loop);
+    // Analyse ~8 fois par seconde (l'autocorrélation est coûteuse sur mobile)
+    if (Date.now() - lastRun < 120) return;
+    lastRun = Date.now();
     analyser.getFloatTimeDomainData(buf);
-    const { freq } = autoCorrelate(buf, sampleRate);
-    if (freq < 25 || freq > 500) { return; } // rien de détecté : on garde l'affichage
-    // corde cible la plus proche
-    const strings = tunerStrings();
-    let best = strings[0], bestCents = Infinity;
-    for (const [n, f] of strings) {
-      const cents = 1200 * Math.log2(freq / f);
-      if (Math.abs(cents) < Math.abs(bestCents)) { bestCents = cents; best = [n, f]; }
+    const freq = autoCorrelate(buf, sampleRate);
+
+    // ── Silence : après 1,5 s sans note, retour à l'état d'origine ──
+    if (freq < 0) {
+      if (Date.now() - lastSound > 1500) {
+        tunerNoteEl.textContent = '—';
+        tunerNoteEl.classList.remove('ok');
+        tunerFreqEl.textContent = 'Joue une corde…';
+        tunerNeedleEl.style.left = '50%';
+        tunerNeedleEl.classList.remove('ok');
+        tunerCentsEl.textContent = '';
+      }
+      return;
     }
-    if (tunerTarget !== best[0]) { tunerTarget = best[0]; }
-    const cents = 1200 * Math.log2(freq / best[1]);
-    tunerNoteEl.textContent = best[0];
+    lastSound = Date.now();
+
+    // ── Corde sélectionnée manuellement : référence pour l'écart ──
+    const strings = tunerStrings();
+    const tgt = strings.find(([n]) => n === tunerTarget) || strings[0];
+    const cents = 1200 * Math.log2(freq / tgt[1]); // écart vs corde choisie
     const ok = Math.abs(cents) < 5;
+
+    // Note chromatique réelle avec octave (ex: "E1", "A#2")
+    const NOTE_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+    const midi = 69 + 12 * Math.log2(freq / 440);
+    const midiR = Math.round(midi);
+    const noteName = NOTE_NAMES[((midiR % 12) + 12) % 12];
+    const octave = Math.floor(midiR / 12) - 1;
+
+    tunerNoteEl.textContent = noteName + octave;
     tunerNoteEl.classList.toggle('ok', ok);
-    tunerFreqEl.textContent = freq.toFixed(1) + ' Hz (cible ' + best[1].toFixed(2) + ' Hz)';
+    tunerFreqEl.textContent = freq.toFixed(1) + ' Hz · corde ' + tgt[0] + ' (cible ' + tgt[1].toFixed(2) + ' Hz)';
+
     const clamped = Math.max(-50, Math.min(50, cents));
-    tunerNeedleEl.style.transform = 'translateX(-50%) rotate(' + (clamped * 0.9) + 'deg)';
-    tunerCentsEl.textContent = ok ? '✅ Accordée !' :
-      (cents < 0 ? '⬇️ Trop bas de ' + Math.abs(cents).toFixed(0) + ' cents'
-                 : '⬆️ Trop haut de ' + cents.toFixed(0) + ' cents');
-    last = best[0];
-    refreshTunerHighlight(best[0]);
+    // Curseur : -50 cents (gauche) → +50 cents (droite), 0 = centre de la jauge
+    tunerNeedleEl.style.left = (50 + clamped) + '%';
+    tunerNeedleEl.classList.toggle('ok', ok);
+    tunerCentsEl.textContent = ok ? '✅ Accordé en ' + tgt[0] + ' !' :
+      (cents < 0 ? '⬇️ En dessous de ' + tgt[0] + ' (' + Math.abs(cents).toFixed(0) + ' cents à monter)'
+                 : '⬆️ Au-dessus de ' + tgt[0] + ' (' + cents.toFixed(0) + ' cents à descendre)');
+    refreshTunerHighlight(null);
   };
   loop();
 }
@@ -771,9 +818,10 @@ async function startTuner() {
     return;
   }
   tunerCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (tunerCtx.state === 'suspended') { try { await tunerCtx.resume(); } catch (_) {} }
   const src = tunerCtx.createMediaStreamSource(tunerStream);
   const analyser = tunerCtx.createAnalyser();
-  analyser.fftSize = 2048;
+  analyser.fftSize = 4096; // fenêtre ~85 ms : assez longue pour un Mi grave (41 Hz)
   src.connect(analyser);
   const buf = new Float32Array(analyser.fftSize);
   tunerRaf = requestAnimationFrame(() => tunerLoop(analyser, buf));
